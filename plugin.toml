@@ -1,0 +1,60 @@
+id = "media-lyrics@wemeetagain416"
+version = "0.3.2"
+api = "0.1"
+name = "Media + Lyrics"
+description = "See what's playing, control it, and follow the lyrics."
+icon = "icon.png"
+extension = "dock-section"
+executable = "wisp-media-lyrics.exe"
+
+[[section]]
+id = "main"
+name = "Media"
+
+[[section]]
+id = "lyrics"
+name = "Lyrics"
+
+[[setting]]
+key = "layout"
+label = "Media layout"
+type = "choice"
+default = "full"
+choices = [{ value = "full", label = "Full" }, { value = "slim", label = "Cover and buttons" }, { value = "compact", label = "Compact" }]
+
+[[setting]]
+key = "style"
+label = "Show lyrics as"
+type = "choice"
+default = "dock-next"
+choices = [{ value = "dock-one", label = "Dock card: one line" }, { value = "dock-next", label = "Dock card: current and next" }, { value = "bar-one", label = "Floating bar: one line" }, { value = "bar-next", label = "Floating bar: current and next" }, { value = "carousel", label = "Floating bar: carousel" }]
+
+[[setting]]
+key = "width"
+label = "Lyrics width"
+type = "choice"
+default = "1"
+choices = [{ value = "1", label = "Normal" }, { value = "2", label = "Wide" }, { value = "3", label = "Wider" }, { value = "4", label = "Widest" }]
+
+[[setting]]
+key = "players"
+label = "Show lyrics for"
+type = "choice"
+default = "any"
+choices = [{ value = "any", label = "Any music player" }, { value = "spotify", label = "Spotify only" }]
+
+[[setting]]
+key = "delay"
+label = "Lyrics delay (minus is earlier)"
+type = "slider"
+default = 0
+min = -3000
+max = 3000
+step = 100
+unit = "ms"
+
+[[setting]]
+key = "popup"
+label = "Show Wisp's popup on hover"
+type = "toggle"
+default = true
