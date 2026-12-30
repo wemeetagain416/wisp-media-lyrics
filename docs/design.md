@@ -34,3 +34,23 @@ window in front of its owner, and Wisp brings the dock forward each time one of 
 popups updates, which would otherwise cover the words for a moment. The window
 reaches over the whole card, icon included, so the card has one highlight, and it
 passes right-clicks on to the dock.
+
+That order is only kept from the moment the dock is next brought forward, so the
+plugin also checks it whenever it looks at the dock, and keeps the dock as the owner
+while a full-screen app hides it.
+
+## Dragging the bar in the popup
+
+Wisp draws the popup and tells its plugin nothing of the pointer there. An
+invisible window, owned by the popup, lies over the bar and takes the pointer.
+It draws nothing: during a drag the plugin sends Wisp the media card with the
+time under the pointer, so Wisp's own bar and time follow. The player hears of
+it once, when the button is let go.
+
+The popup is found by its class and name, and is the song's if it has the size
+that Wisp gives the song's card. Without a cover other plugins' popups can have
+that size too, so the bar's knob must also be where the song is. If a later Wisp
+changes the popup, the bar can't be dragged and all else stays the same.
+
+Wisp closes the popup once the pointer is off it, so the pointer stays within it
+until the button is up.

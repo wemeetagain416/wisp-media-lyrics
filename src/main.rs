@@ -12,6 +12,7 @@ mod lookup;
 mod lyrics;
 mod marker;
 mod media_source;
+mod scrub;
 mod ui;
 use std::io;
 use std::path::PathBuf;
@@ -327,7 +328,12 @@ fn serve(
     let screen = Screen {
         fonts: fonts::Fonts::new()?,
         ui: ui::Ui::start(data.clone(), move |tell| {
-            let _ = clicks.try_send(Event::Told(tell));
+            // Only the steps of a drag may get lost: another follows.
+            if matches!(tell, ui::Tell::Scrub(Some(_))) {
+                let _ = clicks.try_send(Event::Told(tell));
+            } else {
+                let _ = clicks.send(Event::Told(tell));
+            }
         }),
     };
     let songs = lookup::start(data, move |song, answer| {
@@ -416,6 +422,8 @@ fn follow(
     let mut published = Published::default();
     let mut cut: Option<Cut> = None;
     let mut look = Look::default();
+    // Where the bar in the popup is being dragged to, and in which song.
+    let mut held: Option<(u64, u64)> = None;
     changed.store(true, Ordering::Release);
     let mut refresh = true;
     loop {
@@ -432,7 +440,9 @@ fn follow(
         if refresh {
             refresh = false;
             display.play(shown.state.as_ref().and_then(|state| song(state, options)), now);
-            publish(&mut shown.state, &clock, options, &mut published.media, connection, &mut *pipe)?;
+            held = held.filter(|(song, _)| shown.state.as_ref().is_some_and(|state| track_id(state) == *song));
+            let held = held.map(|(_, ms)| ms);
+            publish(&mut shown.state, &clock, held, options, &mut published.media, connection, &mut *pipe)?;
         }
         if let Some(song) = display.take_question(now) {
             let _ = songs.send(song);
@@ -489,6 +499,21 @@ fn follow(
             }
             Some(Event::Told(ui::Tell::NoRoom)) => {
                 options.plain = true;
+                continue;
+            }
+            Some(Event::Told(ui::Tell::Scrub(ms))) => {
+                held = shown.state.as_ref().map(track_id).zip(ms);
+                refresh = true;
+                continue;
+            }
+            Some(Event::Told(ui::Tell::Drop(ms))) => {
+                // Not in a song that began meanwhile.
+                if held.take().is_none_or(|(song, _)| shown.state.as_ref().is_some_and(|state| track_id(state) == song))
+                    && media.seek(ms)
+                {
+                    clock.jump(ms, Instant::now());
+                }
+                refresh = true;
                 continue;
             }
             Some(Event::Told(ui::Tell::Seek(ms))) => {
@@ -573,6 +598,13 @@ fn scene(
         },
         looking: display.looking() && state.is_some(),
         can_seek: state.as_ref().is_some_and(|state| state.can_seek),
+        bar_in_popup: state.as_ref().filter(|state| options.popup && state.can_seek && state.duration_ms > 0).map(
+            |state| scrub::Bar {
+                duration_ms: state.duration_ms.into(),
+                cover: matches!(state.track.picture, Some(Picture::Art(_))),
+                lines: popup_lines(state).count(),
+            },
+        ),
         clock: clock.clone(),
         delay_ms: options.delay_ms,
         bar: options.floating.then(|| (options.lines, [340.0, 500.0, 680.0, 900.0][options.width - 1])),
@@ -598,6 +630,7 @@ fn song(state: &media_source::State, options: Options) -> Option<Song> {
 fn publish(
     state: &mut Option<media_source::State>,
     clock: &Clock,
+    held: Option<u64>,
     options: Options,
     current: &mut Option<DockView>,
     connection: &mut Plugin,
@@ -606,7 +639,7 @@ fn publish(
     if let Some(state) = state.as_mut().filter(|state| state.duration_ms > 0) {
         state.position_ms = clock.position_ms(Instant::now()).min(state.duration_ms.into()) as u32;
     }
-    let next = state.as_ref().map(|state| view(state, options)).transpose()?;
+    let next = state.as_ref().map(|state| view(state, held, options)).transpose()?;
     if next != *current {
         write_message(&connection.view(next.clone())?, pipe)?;
         *current = next;
@@ -761,7 +794,15 @@ fn text(value: &str, max: usize) -> String {
     clean.trim().to_owned()
 }
 
-fn view(state: &media_source::State, options: Options) -> Result<DockView, api::Error> {
+/// The artist and album, as far as they are known.
+fn popup_lines(state: &media_source::State) -> impl Iterator<Item = Text<{ api::MAX_LABEL }>> {
+    [&state.track.artist, &state.track.album]
+        .into_iter()
+        .filter_map(|value| Text::optional(&text(value, api::MAX_LABEL)))
+}
+
+/// `held` is where the bar in the popup is being dragged to.
+fn view(state: &media_source::State, held: Option<u64>, options: Options) -> Result<DockView, api::Error> {
     let (title, artist) = (text(&state.track.title, api::MAX_TITLE), text(&state.track.artist, api::MAX_TITLE));
     let tooltip = match (title.as_str(), artist.as_str()) {
         ("", "") => "Now playing".to_owned(),
@@ -806,16 +847,14 @@ fn view(state: &media_source::State, options: Options) -> Result<DockView, api::
     menu.push(MenuItem::default())?;
     let hover_title = Text::new(&text(&state.track.title, api::MAX_LABEL)).or_else(|_| Text::new("Now playing"))?;
     let mut hover = HoverCard::new(hover_title);
-    for value in [&state.track.artist, &state.track.album] {
-        if let Some(line) = Text::optional(&text(value, api::MAX_LABEL)) {
-            hover.push(HoverRow::Line { text: line })?;
-        }
+    for line in popup_lines(state) {
+        hover.push(HoverRow::Line { text: line })?;
     }
     if state.duration_ms > 0 {
         hover.push(HoverRow::Timeline {
-            position_ms: state.position_ms.min(state.duration_ms),
+            position_ms: held.map_or(state.position_ms, |ms| ms as u32).min(state.duration_ms),
             duration_ms: state.duration_ms,
-            playing: state.playing,
+            playing: state.playing && held.is_none(),
         })?;
     }
     let tooltip = Text::new(&text(&tooltip, api::MAX_TOOLTIP))?;
@@ -887,7 +926,7 @@ mod tests {
     fn metadata_with_unicode_line_breaks_does_not_invalidate_the_view() {
         let mut state = fixture();
         Arc::get_mut(&mut state.track).unwrap().title = "Track\u{2028}name".into();
-        let dock = view(&state, Options::default()).unwrap();
+        let dock = view(&state, None, Options::default()).unwrap();
         assert_eq!(dock.card.unwrap().title.as_str(), "Track name");
     }
 
@@ -965,7 +1004,7 @@ mod tests {
     #[test]
     fn compact_view_is_one_slot_with_toggle_and_menu_track_controls() {
         let state = fixture();
-        let compact = view(&state, Options { layout: Layout::Compact, ..Options::default() }).unwrap();
+        let compact = view(&state, None, Options { layout: Layout::Compact, ..Options::default() }).unwrap();
         let card = compact.card.as_ref().unwrap();
         assert_eq!(card.layout, CardLayout::Compact);
         assert!(card.indicator);
@@ -992,7 +1031,7 @@ mod tests {
 
         let mut paused = fixture();
         paused.playing = false;
-        let paused = view(&paused, Options { layout: Layout::Compact, ..Options::default() }).unwrap();
+        let paused = view(&paused, None, Options { layout: Layout::Compact, ..Options::default() }).unwrap();
         let card = paused.card.as_ref().unwrap();
         assert!(!card.indicator);
         assert_eq!(card.action, Some(Action::Plugin(PLAY)));
@@ -1001,7 +1040,7 @@ mod tests {
         blocked.can_toggle = false;
         blocked.can_next = false;
         blocked.can_previous = false;
-        let blocked = view(&blocked, Options { layout: Layout::Compact, ..Options::default() }).unwrap();
+        let blocked = view(&blocked, None, Options { layout: Layout::Compact, ..Options::default() }).unwrap();
         assert_eq!(blocked.card.as_ref().unwrap().action, None);
         assert_eq!(blocked.card.as_ref().unwrap().swipe, None);
         let items: Vec<_> = blocked.menu.iter().collect();
@@ -1011,7 +1050,7 @@ mod tests {
 
     #[test]
     fn full_view_keeps_three_buttons_without_a_wheel_action() {
-        let view = view(&fixture(), Options::default()).unwrap();
+        let view = view(&fixture(), None, Options::default()).unwrap();
         let card = view.card.as_ref().unwrap();
         assert_eq!(card.layout, CardLayout::Full);
         assert!(!card.indicator);
@@ -1041,7 +1080,7 @@ mod tests {
     #[test]
     fn hover_shows_track_metadata_and_optional_timeline() {
         let mut fake = fixture();
-        let first = view(&fake, Options::default()).unwrap();
+        let first = view(&fake, None, Options::default()).unwrap();
         let card = first.hover.unwrap();
         assert_eq!(card.title.as_str(), "Track");
         let mut rows = card.rows();
@@ -1058,7 +1097,7 @@ mod tests {
         Arc::get_mut(&mut fake.track).unwrap().album.clear();
         fake.position_ms = 300_000;
         fake.playing = false;
-        let paused = view(&fake, Options::default()).unwrap().hover.unwrap();
+        let paused = view(&fake, None, Options::default()).unwrap().hover.unwrap();
         let rows: Vec<_> = paused.rows().collect();
         assert_eq!(rows.len(), 2);
         assert!(matches!(rows[0], HoverRow::Line { text } if text.as_str() == "Artist name"));
@@ -1066,7 +1105,7 @@ mod tests {
 
         Arc::get_mut(&mut fake.track).unwrap().artist.clear();
         fake.duration_ms = 0;
-        assert_eq!(view(&fake, Options::default()).unwrap().hover.unwrap().rows().len(), 0);
+        assert_eq!(view(&fake, None, Options::default()).unwrap().hover.unwrap().rows().len(), 0);
     }
 
     // --- Lyrics. Every line below is made up. ---
@@ -1158,7 +1197,7 @@ mod tests {
     fn the_popup_can_be_off() {
         for view in [
             lyrics_at(300, Options { popup: false, ..Options::default() }),
-            view(&fixture(), Options { popup: false, ..Options::default() }).unwrap(),
+            view(&fixture(), None, Options { popup: false, ..Options::default() }).unwrap(),
         ] {
             assert!(view.hover.is_none() && view.tooltip.as_str().trim().is_empty());
         }
@@ -1180,7 +1219,7 @@ mod tests {
 
     #[test]
     fn the_slim_layout_keeps_the_cover_and_buttons() {
-        let view = view(&fixture(), Options { layout: Layout::Slim, ..Options::default() }).unwrap();
+        let view = view(&fixture(), None, Options { layout: Layout::Slim, ..Options::default() }).unwrap();
         assert_eq!(view.card.as_ref().unwrap().layout, CardLayout::Compact);
         assert_eq!(view.card.as_ref().unwrap().action, Some(Action::OpenNow));
         assert_eq!(view.buttons().len(), 3);
@@ -1334,6 +1373,69 @@ mod tests {
         let (first, fifth) = (shown[restart].1, shown[words.len() - 2].1);
         let took = (fifth - first).as_millis();
         assert!((1_200..1_450).contains(&took), "{took} ms, {shown:?}");
+    }
+
+    /// Notes where the song is moved to.
+    struct Movable(FakePlayer, Arc<std::sync::Mutex<Vec<u64>>>);
+
+    impl Player for Movable {
+        fn snapshot(&mut self) -> Option<media_source::State> {
+            self.0.snapshot()
+        }
+        fn action(&mut self, _: media_source::Action) -> bool {
+            true
+        }
+        fn seek(&mut self, position_ms: u64) -> bool {
+            self.1.lock().unwrap().push(position_ms);
+            true
+        }
+    }
+
+    #[test]
+    fn a_drag_moves_the_bar_and_then_the_song() {
+        let mut host = api::lifecycle::Host::starting(1, 60_000, true);
+        let mut plugin = Plugin::connected(60_000);
+        let hello = host.connected(0, api::PluginId::parse(ID).unwrap()).unwrap();
+        let PluginEvent::Initialize(id) = plugin.received(0, 60_000, ID, hello).unwrap() else {
+            panic!("no handshake");
+        };
+        let mut wire = Vec::new();
+        write_message(&plugin.reply(0, id, true).unwrap(), &mut wire).unwrap();
+        let player = FakePlayer(Arc::new(std::sync::Mutex::new(Some(fixture()))));
+        let seeks = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (songs, _asked) = mpsc::channel::<Song>();
+        let (send, events) = mpsc::sync_channel(8);
+        for tell in [
+            ui::Tell::Scrub(Some(100_000)),
+            ui::Tell::Scrub(Some(150_000)),
+            // Let go of outside: back to where the song is.
+            ui::Tell::Scrub(None),
+            ui::Tell::Scrub(Some(20_000)),
+            ui::Tell::Drop(30_000),
+        ] {
+            send.send(Event::Told(tell)).unwrap();
+        }
+        send.send(Event::Disconnected).unwrap();
+        let windows = FakeWindows(Arc::default());
+        let player = Movable(player, seeks.clone());
+        follow(&mut wire, &mut plugin, player, windows, &songs, &events, &AtomicBool::new(false), || 0).unwrap();
+        assert_eq!(*seeks.lock().unwrap(), [30_000], "only at the end");
+
+        let (mut wire, mut bars) = (wire.as_slice(), Vec::new());
+        while !wire.is_empty() {
+            let message = read_message(&mut wire).unwrap();
+            if let api::lifecycle::HostEvent::View(revision, Some(view)) = host.received(1, 0, message).unwrap()
+                && revision.section == Section::FIRST
+            {
+                // The button doesn't turn into Play for the length of a drag.
+                assert_eq!(view.buttons()[1].icon, Icon::Pause);
+                bars.extend(view.hover.unwrap().rows().filter_map(|row| match row {
+                    HoverRow::Timeline { position_ms, playing, .. } => Some((position_ms / 1_000, *playing)),
+                    _ => None,
+                }));
+            }
+        }
+        assert_eq!(bars, [(83, true), (100, false), (150, false), (83, true), (20, false), (30, true)]);
     }
 
     /// Notes when each message is written.

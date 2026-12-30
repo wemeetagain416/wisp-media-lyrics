@@ -28,6 +28,7 @@ use crate::Lines as Shows;
 use crate::clock::Clock;
 use crate::fonts::Fonts;
 use crate::lyrics::{Lyrics, REST, Steps, fit};
+use crate::scrub::{self, Scrubber};
 
 /// What there is to show.
 #[derive(Clone, Default)]
@@ -39,6 +40,8 @@ pub struct Scene {
     pub looking: bool,
     /// A click on a line can move the song there.
     pub can_seek: bool,
+    /// The bar in Wisp's popup, if the song can be moved.
+    pub bar_in_popup: Option<scrub::Bar>,
     pub clock: Clock,
     pub delay_ms: i64,
     /// The lines and width of the words on the wide dock card, when it shows.
@@ -53,6 +56,11 @@ pub struct Scene {
 
 /// What the windows tell the rest of the plugin.
 pub enum Tell {
+    /// The song's bar in Wisp's popup is being dragged to this time, or no
+    /// longer.
+    Scrub(Option<u64>),
+    /// The bar was let go at this time.
+    Drop(u64),
     /// A click on the line that starts at this time.
     Seek(u64),
     /// The wide card isn't to be found in the dock.
@@ -66,7 +74,7 @@ pub struct Ui {
 
 const WM_SCENE: u32 = WM_APP + 1;
 const WM_OPEN: u32 = WM_APP + 2;
-const WM_MOUSELEAVE: u32 = 0x02A3;
+pub const WM_MOUSELEAVE: u32 = 0x02A3;
 
 impl Ui {
     pub fn start(data: Option<PathBuf>, tell: impl Fn(Tell) + Send + 'static) -> Option<Self> {
@@ -131,7 +139,7 @@ thread_local! {
 
 /// Runs `act` on the app. Windows calls back into the window procedure during
 /// some calls; those messages find the app busy and get default handling.
-fn with_app(act: impl FnOnce(&mut App)) -> bool {
+pub fn with_app(act: impl FnOnce(&mut App)) -> bool {
     APP.with(|app| match app.try_borrow_mut() {
         Ok(mut app) => app.as_mut().map(act).is_some(),
         Err(_) => false,
@@ -147,15 +155,16 @@ struct Places {
     lyrics: Option<(i32, i32, i32, i32)>,
 }
 
-struct App {
+pub struct App {
     scene: Arc<Mutex<Scene>>,
-    tell: Box<dyn Fn(Tell)>,
+    pub tell: Box<dyn Fn(Tell)>,
     fonts: Fonts,
     d2d: ID2D1Factory,
     file: Option<PathBuf>,
     places: Places,
     panel: Panel,
     card: InDock,
+    pub scrubber: Scrubber,
     window: Option<Window>,
 }
 
@@ -171,13 +180,14 @@ impl App {
             for (name, procedure) in [
                 (PANEL_CLASS, panel_procedure as unsafe extern "system" fn(_, _, _, _) -> _),
                 (CARD_CLASS, card_procedure),
+                (scrub::CLASS, scrub::procedure),
                 (WINDOW_CLASS, window_procedure),
             ] {
                 let class = WNDCLASSW {
                     lpfnWndProc: Some(procedure),
                     hInstance: instance,
                     lpszClassName: name,
-                    hCursor: LoadCursorW(None, IDC_ARROW)?,
+                    hCursor: LoadCursorW(None, if name == scrub::CLASS { IDC_HAND } else { IDC_ARROW })?,
                     style: CS_HREDRAW | CS_VREDRAW,
                     ..Default::default()
                 };
@@ -188,7 +198,8 @@ impl App {
             let d2d: ID2D1Factory = D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
             let panel = Panel::new(instance)?;
             let card = InDock::new(instance)?;
-            Ok(Self { scene, tell, fonts: Fonts::new()?, d2d, file, places, panel, card, window: None })
+            let scrubber = Scrubber::default();
+            Ok(Self { scene, tell, fonts: Fonts::new()?, d2d, file, places, panel, card, scrubber, window: None })
         }
     }
 
@@ -202,7 +213,7 @@ impl App {
     }
 
     /// Brings both windows up to date and sets the timer for the next change.
-    fn tick(&mut self) {
+    pub fn tick(&mut self) {
         let Ok(scene) = self.scene.lock().map(|scene| scene.clone()) else {
             return;
         };
@@ -213,9 +224,13 @@ impl App {
             Some(GLANCE)
         });
         let window = self.window.as_mut().and_then(|window| window.tick(&scene, &self.fonts, &self.d2d, now));
+        if let Some(tell) = self.scrubber.catch_up(now) {
+            (self.tell)(tell);
+        }
+        let scrubber = self.scrubber.tick(&scene, now);
         // SAFETY: the panel window lives as long as the app.
         unsafe {
-            match [panel, card, window].into_iter().flatten().min() {
+            match [panel, card, scrubber, window].into_iter().flatten().min() {
                 Some(wait) => {
                     SetTimer(Some(self.panel.reel.hwnd), 1, wait.as_millis().clamp(10, 60_000) as u32, None);
                 }
@@ -633,7 +648,7 @@ impl Reel {
 }
 
 /// A small window that floats over others and never takes the focus.
-unsafe fn floating(class: PCWSTR, name: PCWSTR, instance: HINSTANCE) -> Result<HWND> {
+pub unsafe fn floating(class: PCWSTR, name: PCWSTR, instance: HINSTANCE) -> Result<HWND> {
     // SAFETY: the class is registered on this thread.
     unsafe {
         CreateWindowExW(
@@ -774,9 +789,6 @@ struct InDock {
     reel: Reel,
     /// Tells when the dock's window moves, shows or hides.
     hook: Option<(HWND, HWINEVENTHOOK)>,
-    /// The dock owns the words' window. Windows keeps an owned window in front
-    /// of its owner, and Wisp brings the dock forward with every popup.
-    owned: bool,
     /// The dock's place when the card was last found.
     rest: Option<RECT>,
     found: Option<(i32, i32)>,
@@ -795,7 +807,6 @@ impl InDock {
         Ok(Self {
             reel: Reel::new(hwnd),
             hook: None,
-            owned: false,
             rest: None,
             found: None,
             stirred: None,
@@ -819,7 +830,12 @@ impl InDock {
             return Ok(None);
         };
         self.revive();
-        self.watch(dock().map(|(window, _)| window));
+        // The dock keeps the words while it is hidden, as by a full-screen app.
+        // Let go of, they would come back behind it.
+        // SAFETY: a plain query.
+        let hidden =
+            || self.hook.map(|(window, _)| window).filter(|window| unsafe { IsWindow(Some(*window)) }.as_bool());
+        self.watch(dock().map(|(window, _)| window).or_else(hidden));
         // The dock comes to the front with its menus too, without changing.
         let same = dock().map(|(_, r)| r).filter(|r| self.reel.visible && self.rest == Some(*r));
         let Some(r) = same.or_else(|| resting_dock().map(|(r, _)| r)) else {
@@ -856,17 +872,23 @@ impl InDock {
             x: left,
             y: y + (r.bottom - r.top - size.cy) / 2,
         });
-        // Only needed if the dock refused to own this window.
-        if !self.owned {
-            // SAFETY: orders our own window.
-            unsafe {
-                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE;
-                let _ = SetWindowPos(self.reel.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
-            }
-        }
+        self.keep_in_front();
         let stirring = self.stirred.is_some_and(|at| now.duration_since(at) < STIR);
         let glance = if stirring { FRAME } else { GLANCE };
         Ok(Some(next.unwrap_or(glance).min(glance)))
+    }
+
+    /// Puts the words in front of the dock if they aren't. Windows sees to that
+    /// only when the dock is brought forward, not when it takes the words on.
+    fn keep_in_front(&self) {
+        let Some((dock, _)) = self.hook else { return };
+        if !in_front_of(self.reel.hwnd, dock) {
+            // SAFETY: orders our own window.
+            unsafe {
+                let flags = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                let _ = SetWindowPos(self.reel.hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, flags);
+            }
+        }
     }
 
     /// Makes the window again if it went away with a dock that owned it.
@@ -893,9 +915,10 @@ impl InDock {
             if let Some((_, hook)) = self.hook.take() {
                 let _ = UnhookWinEvent(hook);
             }
-            // For a window without a parent, this sets its owner.
+            // For a window without a parent, this sets its owner. Windows keeps
+            // an owned window in front of its owner, and Wisp brings the dock
+            // forward with every popup.
             SetWindowLongPtrW(self.reel.hwnd, GWLP_HWNDPARENT, dock.map_or(0, |window| window.0 as isize));
-            self.owned = dock.is_some() && GetWindow(self.reel.hwnd, GW_OWNER).ok() == dock;
             if let Some(window) = dock {
                 let mut process = 0;
                 GetWindowThreadProcessId(window, Some(&mut process));
@@ -963,7 +986,7 @@ fn resting_dock() -> Option<(RECT, HMONITOR)> {
 }
 
 /// How often the shown bar looks for a full-screen app or a dock that moved.
-const GLANCE: Duration = Duration::from_millis(300);
+pub const GLANCE: Duration = Duration::from_millis(300);
 
 /// Wisp's dock and where it is. The dock shares the launcher's window unless
 /// the launcher opens in the middle of the screen.
@@ -977,6 +1000,23 @@ fn dock() -> Option<(HWND, RECT)> {
             IsWindowVisible(window).as_bool().then_some((window, r))
         }
     })
+}
+
+/// Whether `window` is anywhere in front of `other`.
+pub fn in_front_of(window: HWND, other: HWND) -> bool {
+    // SAFETY: plain queries. Other apps' windows can come and go meanwhile, so
+    // the number of steps is limited.
+    unsafe {
+        let mut at = other;
+        for _ in 0..500 {
+            match GetWindow(at, GW_HWNDPREV) {
+                Ok(before) if before == window => return true,
+                Ok(before) => at = before,
+                Err(_) => return false,
+            }
+        }
+    }
+    false
 }
 
 /// Whether any app shows a menu.
@@ -1061,7 +1101,7 @@ fn fullscreen() -> bool {
 }
 
 /// Asks for WM_MOUSELEAVE once the pointer leaves `hwnd`.
-fn tell_when_left(hwnd: HWND) {
+pub fn tell_when_left(hwnd: HWND) {
     let mut leave = TRACKMOUSEEVENT {
         cbSize: size_of::<TRACKMOUSEEVENT>() as u32,
         dwFlags: TME_LEAVE,
